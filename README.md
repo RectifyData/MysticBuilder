@@ -38,9 +38,9 @@ MysticBuilder provides a convenient way to build GSIs directly through GitHub Ac
 
 ## Downloads
 
-Build outputs are available through GitHub Actions artifacts.
+Only the compressed GSI `.zip` is uploaded as a GitHub Actions artifact. Raw `.img` files are not published.
 
-If release publishing is enabled, completed builds are also published under the repository's **Releases** section.
+If release publishing is enabled, the compressed ZIP is also attached to a GitHub Release.
 
 ## Requirements
 
