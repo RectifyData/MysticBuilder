@@ -400,7 +400,7 @@ jobs:
           manifest = destination / "SHA256SUMS"
           with manifest.open("w", encoding="utf-8") as output:
               for path in sorted(published_files):
-                  output.write(f"{sha256(path)}  {path.name}\\n")
+                  output.write(f"{sha256(path)}  {path.name}\n")
 
           script = destination / "reassemble.sh"
           script.write_text("""#!/usr/bin/env bash
