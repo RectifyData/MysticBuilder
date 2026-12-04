@@ -182,51 +182,117 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import json
-          import os
+          import shutil
+          import time
+          import urllib.error
+          import urllib.parse
           import urllib.request
           import zipfile
           from pathlib import Path
 
-          repo = "topjohnwu/samloader-rs"
-          request = urllib.request.Request(
-              f"https://api.github.com/repos/{repo}/releases/latest",
-              headers={"User-Agent": "MysticGSI-GitHub-Actions"}
-          )
-          with urllib.request.urlopen(request, timeout=60) as response:
-              release = json.load(response)
+          repository = "topjohnwu/samloader-rs"
+          user_agent = "MysticGSI-GitHub-Actions"
+          latest_url = f"https://github.com/{repository}/releases/latest"
 
-          filters = ("x86_64", "linux")
-          asset = next(
-              (item for item in release.get("assets", [])
-               if all(token in item["name"].lower() for token in filters)),
-              None
+          def open_with_retry(request, description):
+              for attempt in range(5):
+                  try:
+                      return urllib.request.urlopen(request, timeout=90)
+                  except urllib.error.HTTPError as error:
+                      retryable = error.code in (408, 429, 500, 502, 503, 504)
+                      if not retryable or attempt == 4:
+                          detail = error.read(500).decode("utf-8", errors="replace")
+                          raise SystemExit(
+                              f"{description} failed with HTTP {error.code}. "
+                              f"Response: {detail or error.reason}"
+                          ) from error
+                      retry_after = error.headers.get("Retry-After")
+                      try:
+                          delay = min(60, max(1, int(retry_after))) if retry_after else 2 ** attempt
+                      except ValueError:
+                          delay = 2 ** attempt
+                      print(f"{description}: HTTP {error.code}; retrying in {delay}s.")
+                      error.close()
+                      time.sleep(delay)
+                  except urllib.error.URLError as error:
+                      if attempt == 4:
+                          raise SystemExit(f"{description} failed: {error.reason}") from error
+                      delay = 2 ** attempt
+                      print(f"{description}: network error; retrying in {delay}s.")
+                      time.sleep(delay)
+
+          # Use GitHub's normal latest-release redirect instead of the REST API.
+          # This avoids the shared unauthenticated API rate limit seen on hosted runners.
+          latest_request = urllib.request.Request(
+              latest_url,
+              headers={"User-Agent": user_agent, "Accept": "text/html"}
           )
-          if asset is None:
-              available = [item["name"] for item in release.get("assets", [])]
+          with open_with_retry(latest_request, "Resolving latest samloader-rs release") as response:
+              final_url = response.geturl()
+
+          parsed = urllib.parse.urlparse(final_url)
+          prefix = f"/{repository}/releases/tag/"
+          if not parsed.path.startswith(prefix):
               raise SystemExit(
-                  "No x86_64 Linux samloader-rs release asset found. "
-                  f"Available assets: {available}"
+                  f"Could not resolve the latest samloader-rs release tag: {final_url}"
               )
 
-          archive = Path("samloader-release.zip")
-          urllib.request.urlretrieve(asset["browser_download_url"], archive)
-          binary = None
-          with zipfile.ZipFile(archive) as zf:
-              candidates = [
-                  name for name in zf.namelist()
-                  if not name.endswith("/") and "samloader" in Path(name).name.lower()
-              ]
-              if not candidates:
-                  raise SystemExit("The samloader-rs archive contains no samloader binary.")
-              # Prefer the shortest path to avoid selecting documentation or nested extras.
-              member = min(candidates, key=lambda name: (name.count("/"), len(name)))
-              binary = zf.read(member)
+          tag = urllib.parse.unquote(parsed.path[len(prefix):]).strip("/")
+          if not tag or "/" in tag:
+              raise SystemExit(f"Invalid samloader-rs release tag resolved: {tag!r}")
 
-          Path("samloader").write_bytes(binary)
-          Path("samloader").chmod(0o755)
-          archive.unlink(missing_ok=True)
-          print(f"Installed samloader-rs asset: {asset['name']}")
+          # The upstream release workflow names Linux x86_64 assets from the
+          # Cargo package version, while release tags may optionally start with 'v'.
+          version = tag[1:] if tag.startswith("v") else tag
+          asset_name = f"samloader-v{version}-linux-x86_64.zip"
+          asset_url = (
+              f"https://github.com/{repository}/releases/download/"
+              f"{urllib.parse.quote(tag, safe='')}/{urllib.parse.quote(asset_name, safe='')}"
+          )
+
+          print(f"Resolved samloader-rs release: {tag}")
+          print(f"Downloading upstream asset: {asset_name}")
+          archive = Path("samloader-release.zip")
+          asset_request = urllib.request.Request(
+              asset_url,
+              headers={"User-Agent": user_agent, "Accept": "application/octet-stream"}
+          )
+          with open_with_retry(asset_request, "Downloading samloader-rs binary") as response:
+              with archive.open("wb") as output:
+                  shutil.copyfileobj(response, output, length=8 * 1024 * 1024)
+
+          if not archive.is_file() or archive.stat().st_size == 0:
+              raise SystemExit("The samloader-rs release download was empty.")
+
+          try:
+              with zipfile.ZipFile(archive) as zf:
+                  bad_member = zf.testzip()
+                  if bad_member is not None:
+                      raise SystemExit(f"Corrupt file in samloader-rs archive: {bad_member}")
+                  candidates = [
+                      name for name in zf.namelist()
+                      if not name.endswith("/") and Path(name).name == "samloader"
+                  ]
+                  if len(candidates) != 1:
+                      raise SystemExit(
+                          "Expected exactly one Linux samloader binary in the release ZIP; "
+                          f"found: {candidates}"
+                      )
+                  binary = zf.read(candidates[0])
+          except zipfile.BadZipFile as error:
+              raise SystemExit(
+                  f"Downloaded samloader-rs asset is not a valid ZIP: {error}"
+              ) from error
+          finally:
+              archive.unlink(missing_ok=True)
+
+          if not binary.startswith(b"\\x7fELF"):
+              raise SystemExit("The downloaded samloader file is not a Linux ELF executable.")
+
+          executable = Path("samloader")
+          executable.write_bytes(binary)
+          executable.chmod(0o755)
+          print(f"Installed samloader-rs {tag} ({len(binary)} bytes).")
           PY
           ./samloader --help
 
