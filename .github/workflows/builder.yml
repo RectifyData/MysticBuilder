@@ -286,7 +286,7 @@ jobs:
           finally:
               archive.unlink(missing_ok=True)
 
-          if not binary.startswith(b"\\x7fELF"):
+          if binary[:4] != bytes((0x7F, 0x45, 0x4C, 0x46)):
               raise SystemExit("The downloaded samloader file is not a Linux ELF executable.")
 
           executable = Path("samloader")
