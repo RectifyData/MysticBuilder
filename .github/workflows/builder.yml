@@ -342,6 +342,93 @@ jobs:
           echo "Compressed ZIP files selected for publishing:"
           find release-files -type f -name '*.zip' -print | sort
 
+      - name: Prepare GitHub Release assets
+        if: inputs.publish_release
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib
+          import shutil
+
+          source_root = Path("release-files")
+          destination = Path("release-assets")
+          # Stay comfortably below GitHub's 2 GiB per-release-asset limit.
+          chunk_size = 1900 * 1024 * 1024
+          zip_files = sorted(source_root.rglob("*.zip"))
+          if not zip_files:
+              raise SystemExit("No ZIP files are available for release publishing.")
+
+          names = [path.name for path in zip_files]
+          if len(names) != len(set(names)):
+              raise SystemExit("ZIP files have duplicate basenames; refusing ambiguous release asset names.")
+
+          published_files = []
+          for source in zip_files:
+              target_name = source.name
+              size = source.stat().st_size
+              if size <= chunk_size:
+                  target = destination / target_name
+                  shutil.copy2(source, target)
+                  published_files.append(target)
+                  print(f"Release asset: {target.name} ({size} bytes)")
+                  continue
+
+              print(f"Splitting oversized ZIP: {source.name} ({size} bytes)")
+              with source.open("rb") as reader:
+                  index = 0
+                  while True:
+                      data = reader.read(chunk_size)
+                      if not data:
+                          break
+                      chunk = destination / f"{target_name}.part{index:03d}"
+                      with chunk.open("wb") as writer:
+                          writer.write(data)
+                      published_files.append(chunk)
+                      print(f"Created {chunk.name} ({len(data)} bytes)")
+                      index += 1
+
+          def sha256(path):
+              digest = hashlib.sha256()
+              with path.open("rb") as stream:
+                  for block in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+                      digest.update(block)
+              return digest.hexdigest()
+
+          manifest = destination / "SHA256SUMS"
+          with manifest.open("w", encoding="utf-8") as output:
+              for path in sorted(published_files):
+                  output.write(f"{sha256(path)}  {path.name}\\n")
+
+          script = destination / "reassemble.sh"
+          script.write_text("""#!/usr/bin/env bash
+          set -euo pipefail
+          if [[ $# -ne 2 ]]; then
+            echo "Usage: ./reassemble.sh <archive.zip> <output.zip>" >&2
+            exit 2
+          fi
+          prefix="$(basename -- "$1")"
+          output="$2"
+          sha256sum -c SHA256SUMS
+          mapfile -d '' chunks < <(find . -maxdepth 1 -type f -name "${prefix}.part*" -print0 | sort -zV)
+          if (( ${#chunks[@]} == 0 )); then
+            echo "No chunks found for ${prefix}" >&2
+            exit 1
+          fi
+          cat "${chunks[@]}" > "$output"
+          if command -v unzip >/dev/null 2>&1; then
+            unzip -t "$output"
+          fi
+          echo "Reassembled: $output"
+          """, encoding="utf-8")
+          script.chmod(0o755)
+          print("Release assets prepared:")
+          for path in sorted(destination.iterdir()):
+              print(f"  {path.name} ({path.stat().st_size} bytes)")
+          PY
+
       - name: Upload GSI artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -367,7 +454,7 @@ jobs:
             - Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
             Device boot compatibility is not verified by this build.
-          files: release-files/**/*.zip
+          files: release-assets/*
           fail_on_unmatched_files: true
           generate_release_notes: true
 
