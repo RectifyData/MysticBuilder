@@ -291,8 +291,8 @@ jobs:
             exit 1
           fi
           find out -type f -printf '%p (%s bytes)\n' | sort
-          if ! find out -type f \( -name '*.zip' -o -name '*.img' \) -print -quit | grep -q .; then
-            echo "::error::No ZIP or IMG output was generated."
+          if ! find out -type f -name '*.zip' -print -quit | grep -q .; then
+            echo "::error::No compressed ZIP output was generated."
             exit 1
           fi
 
@@ -327,26 +327,26 @@ jobs:
             echo "::warning::resize2fs could not minimize this image; it may not be EXT4. Keeping the generated image."
           fi
 
-      - name: Collect build outputs
+      - name: Collect compressed ZIP output
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p release-files
           if [[ -d mysticgsi/out ]]; then
-            find mysticgsi/out -type f \( -name '*.zip' -o -name '*.img' \) \
-              -exec cp --parents {} release-files/ \;
+            find mysticgsi/out -type f -name '*.zip' -exec cp --parents {} release-files/ +
           fi
-          if [[ -z "$(find release-files -type f -print -quit)" ]]; then
-            echo "::error::No build outputs were collected."
+          if [[ -z "$(find release-files -type f -name '*.zip' -print -quit)" ]]; then
+            echo "::error::No compressed ZIP outputs were collected."
             exit 1
           fi
-          find release-files -type f -printf '%p (%s bytes)\n' | sort
+          echo "Compressed ZIP files selected for publishing:"
+          find release-files -type f -name '*.zip' -print | sort
 
       - name: Upload GSI artifacts
         uses: actions/upload-artifact@v4
         with:
           name: MysticGSI-${{ inputs.build_name }}
-          path: release-files/
+          path: release-files/**/*.zip
           if-no-files-found: error
           compression-level: 0
           retention-days: 30
@@ -367,7 +367,7 @@ jobs:
             - Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
             Device boot compatibility is not verified by this build.
-          files: release-files/**/*
+          files: release-files/**/*.zip
           fail_on_unmatched_files: true
           generate_release_notes: true
 
