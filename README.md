@@ -40,7 +40,7 @@ MysticBuilder provides a convenient way to build GSIs directly through GitHub Ac
 
 Only the compressed GSI `.zip` is uploaded as a GitHub Actions artifact. Raw `.img` files are not published.
 
-If release publishing is enabled, the compressed ZIP is also attached to a GitHub Release.
+If release publishing is enabled, ZIPs up to 1,900 MiB are attached directly to the GitHub Release. Larger ZIPs are automatically split into numbered parts, with a SHA-256 checksum manifest and a `reassemble.sh` script included. Download all parts and the helper files into the same folder, then run `./reassemble.sh <archive.zip> <output.zip>` to verify and rebuild the original ZIP. The Actions artifact retains the original unsplit ZIP.
 
 ## Requirements
 
