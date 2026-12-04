@@ -1,0 +1,384 @@
+name: MysticGSI Builder
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_name:
+        description: "Name for this GSI build"
+        required: true
+        default: "MysticGSI-build"
+        type: string
+      firmware_source:
+        description: "Where to get the source firmware"
+        required: true
+        default: "samsung"
+        type: choice
+        options:
+          - samsung
+          - url
+      samsung_model:
+        description: "Samsung model (used when firmware_source=samsung)"
+        required: false
+        default: "SM-A045F"
+        type: string
+      samsung_region:
+        description: "Samsung CSC/region (used when firmware_source=samsung)"
+        required: false
+        default: "SEK"
+        type: string
+      firmware_url:
+        description: "Direct firmware URL (used when firmware_source=url)"
+        required: false
+        type: string
+      mysticgsi_ref:
+        description: "MysticGSI branch, tag, or commit"
+        required: true
+        default: "main"
+        type: string
+      rom_type:
+        description: "ROM type"
+        required: true
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - pixel
+          - oneui
+          - hyperos
+          - miui
+          - coloros
+          - realmeui
+          - oxygenos
+          - nothing
+          - motorola
+      no_debloat:
+        description: "Keep apps that MysticGSI would normally debloat"
+        required: true
+        default: false
+        type: boolean
+      resize_ext4:
+        description: "Run e2fsck and resize the newest output IMG to minimum size"
+        required: true
+        default: true
+        type: boolean
+      publish_release:
+        description: "Also publish the generated files as a GitHub Release"
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mysticgsi-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build GSI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      PYTHONUNBUFFERED: "1"
+
+    steps:
+      - name: Check available disk space and clean temporary data
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Disk before cleanup:"
+          df -h /
+          # GitHub-hosted runners are disposable. Clean only temporary/cache data;
+          # do not repartition, format, or erase the runner's system disk.
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/*
+          echo "Disk after cleanup:"
+          df -h /
+          available_kb="$(df -Pk / | awk 'NR==2 {print $4}')"
+          available_gb=$((available_kb / 1024 / 1024))
+          if (( available_gb < 25 )); then
+            echo "::error::Only ${available_gb} GiB is available. MysticGSI needs substantial temporary storage; use a larger runner."
+            exit 1
+          fi
+
+      - name: Install host packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            git curl wget aria2 patch openssl ca-certificates \
+            libarchive-tools e2fsprogs unzip zip jq \
+            python3 python3-venv python3-pip \
+            default-jre-headless
+
+      - name: Clone MysticGSI
+        shell: bash
+        env:
+          MYSTICGSI_REF: ${{ inputs.mysticgsi_ref }}
+        run: |
+          set -euo pipefail
+          git clone https://github.com/MysticGSI/mysticgsi.git mysticgsi
+          cd mysticgsi
+          git checkout --detach "$MYSTICGSI_REF"
+          echo "MysticGSI commit: $(git rev-parse HEAD)"
+
+      - name: Set up MysticGSI
+        working-directory: mysticgsi
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x setup_host.py
+          ./setup_host.py
+          if [[ ! -x .venv/bin/python ]]; then
+            echo "::error::MysticGSI setup did not create .venv/bin/python."
+            exit 1
+          fi
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install -r requirements.txt
+          .venv/bin/python --version
+
+      - name: Apply One UI Core compatibility patch
+        working-directory: mysticgsi
+        shell: bash
+        run: |
+          set -euo pipefail
+          .venv/bin/python - <<'PY'
+          from pathlib import Path
+          import re
+
+          path = Path("tools/porting/framework.py")
+          if not path.is_file():
+              raise SystemExit(f"Expected MysticGSI patch target was not found: {path}")
+
+          source = path.read_text()
+          pattern = (
+              r'raise RuntimeError\(\s*'
+              r'f"Failed to apply \{patch_name\} to \{path\} \(\{rc\}\)"'
+              r'\s*\)'
+          )
+          replacement = 'print(f"[WARN] Skipping {patch_name} (not present in One UI Core)")'
+          patched, count = re.subn(pattern, replacement, source)
+
+          if count:
+              path.write_text(patched)
+              print(f"Applied One UI Core compatibility patch ({count} replacement(s)).")
+          elif replacement in source:
+              print("One UI Core compatibility patch is already present.")
+          else:
+              raise SystemExit(
+                  "Could not safely apply the notebook's One UI Core patch: "
+                  "the expected source block has changed. Review framework.py "
+                  "instead of silently modifying a different code path."
+              )
+          PY
+
+      - name: Set up samloader-rs
+        if: inputs.firmware_source == 'samsung'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.request
+          import zipfile
+          from pathlib import Path
+
+          repo = "topjohnwu/samloader-rs"
+          request = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/releases/latest",
+              headers={"User-Agent": "MysticGSI-GitHub-Actions"}
+          )
+          with urllib.request.urlopen(request, timeout=60) as response:
+              release = json.load(response)
+
+          filters = ("x86_64", "linux")
+          asset = next(
+              (item for item in release.get("assets", [])
+               if all(token in item["name"].lower() for token in filters)),
+              None
+          )
+          if asset is None:
+              available = [item["name"] for item in release.get("assets", [])]
+              raise SystemExit(
+                  "No x86_64 Linux samloader-rs release asset found. "
+                  f"Available assets: {available}"
+              )
+
+          archive = Path("samloader-release.zip")
+          urllib.request.urlretrieve(asset["browser_download_url"], archive)
+          binary = None
+          with zipfile.ZipFile(archive) as zf:
+              candidates = [
+                  name for name in zf.namelist()
+                  if not name.endswith("/") and "samloader" in Path(name).name.lower()
+              ]
+              if not candidates:
+                  raise SystemExit("The samloader-rs archive contains no samloader binary.")
+              # Prefer the shortest path to avoid selecting documentation or nested extras.
+              member = min(candidates, key=lambda name: (name.count("/"), len(name)))
+              binary = zf.read(member)
+
+          Path("samloader").write_bytes(binary)
+          Path("samloader").chmod(0o755)
+          archive.unlink(missing_ok=True)
+          print(f"Installed samloader-rs asset: {asset['name']}")
+          PY
+          ./samloader --help
+
+      - name: Download Samsung firmware
+        if: inputs.firmware_source == 'samsung'
+        shell: bash
+        env:
+          SAMSUNG_MODEL: ${{ inputs.samsung_model }}
+          SAMSUNG_REGION: ${{ inputs.samsung_region }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$SAMSUNG_MODEL" || -z "$SAMSUNG_REGION" ]]; then
+            echo "::error::Samsung model and CSC/region are required."
+            exit 1
+          fi
+          mkdir -p firmware
+          ./samloader download \
+            -m "$SAMSUNG_MODEL" \
+            -r "$SAMSUNG_REGION" \
+            -o "$GITHUB_WORKSPACE/firmware/firmware.zip"
+          test -s firmware/firmware.zip
+
+      - name: Download firmware URL
+        if: inputs.firmware_source == 'url'
+        shell: bash
+        env:
+          FIRMWARE_URL: ${{ inputs.firmware_url }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$FIRMWARE_URL" ]]; then
+            echo "::error::Provide firmware_url when firmware_source=url."
+            exit 1
+          fi
+          mkdir -p firmware
+          curl --fail --location --retry 5 --retry-all-errors \
+            --connect-timeout 30 \
+            "$FIRMWARE_URL" \
+            --output firmware/firmware.zip
+          test -s firmware/firmware.zip
+
+      - name: Build GSI
+        working-directory: mysticgsi
+        shell: bash
+        env:
+          BUILD_NAME: ${{ inputs.build_name }}
+          ROM_TYPE: ${{ inputs.rom_type }}
+          NO_DEBLOAT: ${{ inputs.no_debloat }}
+          FIRMWARE_FILE: ${{ github.workspace }}/firmware/firmware.zip
+        run: |
+          set -euo pipefail
+          if [[ -z "$BUILD_NAME" ]]; then
+            echo "::error::Build name cannot be empty."
+            exit 1
+          fi
+          args=(build "$BUILD_NAME" "$FIRMWARE_FILE" --type "$ROM_TYPE" --compress)
+          if [[ "$NO_DEBLOAT" == "true" ]]; then
+            args+=(--no-debloat)
+          fi
+          .venv/bin/python cli.py "${args[@]}"
+          if [[ ! -d out ]]; then
+            echo "::error::MysticGSI completed without creating the out directory."
+            exit 1
+          fi
+          find out -type f -printf '%p (%s bytes)\n' | sort
+          if ! find out -type f \( -name '*.zip' -o -name '*.img' \) -print -quit | grep -q .; then
+            echo "::error::No ZIP or IMG output was generated."
+            exit 1
+          fi
+
+      - name: Check and minimize newest EXT4 image
+        if: inputs.resize_ext4
+        working-directory: mysticgsi
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="$(find out -type f -name '*.img' -printf '%T@ %p\n' | sort -nr | head -n1 | cut -d' ' -f2- || true)"
+          if [[ -z "$image" ]]; then
+            echo "::warning::No IMG output found; skipping EXT4 resize."
+            exit 0
+          fi
+
+          echo "Selected newest image: $image"
+          ls -lh "$image"
+          # e2fsck exit codes 0 and 1 are acceptable (clean / corrected).
+          set +e
+          e2fsck -fy "$image"
+          fsck_status=$?
+          set -e
+          if (( fsck_status > 1 )); then
+            echo "::warning::e2fsck returned $fsck_status; leaving image un-resized."
+            exit 0
+          fi
+
+          if resize2fs -M "$image"; then
+            echo "Minimized EXT4 image:"
+            ls -lh "$image"
+          else
+            echo "::warning::resize2fs could not minimize this image; it may not be EXT4. Keeping the generated image."
+          fi
+
+      - name: Collect build outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-files
+          if [[ -d mysticgsi/out ]]; then
+            find mysticgsi/out -type f \( -name '*.zip' -o -name '*.img' \) \
+              -exec cp --parents {} release-files/ \;
+          fi
+          if [[ -z "$(find release-files -type f -print -quit)" ]]; then
+            echo "::error::No build outputs were collected."
+            exit 1
+          fi
+          find release-files -type f -printf '%p (%s bytes)\n' | sort
+
+      - name: Upload GSI artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: MysticGSI-${{ inputs.build_name }}
+          path: release-files/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: inputs.publish_release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: mysticgsi-${{ inputs.build_name }}-${{ github.run_number }}
+          name: MysticGSI ${{ inputs.build_name }} (run ${{ github.run_number }})
+          body: |
+            Automated MysticGSI build.
+
+            - Build name: `${{ inputs.build_name }}`
+            - ROM type: `${{ inputs.rom_type }}`
+            - Firmware source: `${{ inputs.firmware_source }}`
+            - MysticGSI ref: `${{ inputs.mysticgsi_ref }}`
+            - Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+            Device boot compatibility is not verified by this build.
+          files: release-files/**/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MysticGSI-logs-${{ github.run_number }}
+          path: |
+            mysticgsi/*.log
+            mysticgsi/out/**/*.log
+            firmware/
+          if-no-files-found: ignore
+          retention-days: 7
